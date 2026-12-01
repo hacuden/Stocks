@@ -3,6 +3,7 @@ import streamlit as st
 
 import backtest as bt
 import scanner
+import value
 
 st.set_page_config(page_title="Stock Scanner", layout="wide")
 st.title("Stock Scanner")
@@ -36,7 +37,7 @@ tickers = (
     else universe()
 )
 
-tab_scan, tab_bt = st.tabs(["Scanner", "Backtest"])
+tab_scan, tab_bt, tab_val = st.tabs(["Scanner", "Backtest", "Value + Timing"])
 
 # ---------------- Scanner ----------------
 with tab_scan:
@@ -100,3 +101,76 @@ with tab_bt:
             "Uses today's S&P 500 members (survivorship bias), ignores costs, and signals "
             "cluster in time. 'edge_vs_baseline_%' near zero means the setup adds nothing."
         )
+
+# ---------------- Value + Timing ----------------
+with tab_val:
+    st.write(
+        "Step 1: screen for Buffett-style value (high ROE and margins, low debt, positive free cash "
+        "flow, reasonable P/E and P/B, trading below Graham value). Step 2: see which of those "
+        "also have a technical setup, and which setup has worked best on them."
+    )
+    st.caption(
+        "A screen cannot judge moat or management, which is most of Buffett's edge. "
+        "Treat results as a shortlist to research, not buy signals."
+    )
+    v1, v2 = st.columns(2)
+    n_val = v1.slider("Tickers to screen", 25, max(len(tickers), 26), min(150, max(len(tickers), 26)))
+    min_val = v2.slider("Min value score (of 9)", 1, 9, 6)
+
+    @st.cache_data(ttl=24 * 3600, show_spinner="Pulling fundamentals (takes a few minutes)...")
+    def run_value(tk: tuple[str, ...]) -> pd.DataFrame:
+        return value.screen(list(tk))
+
+    if st.button("Run value screen", type="primary"):
+        st.session_state["val_df"] = run_value(tuple(tickers[:n_val]))
+        st.session_state.pop("val_bt", None)
+
+    vdf = st.session_state.get("val_df")
+    if vdf is not None and not vdf.empty:
+        picks = vdf[vdf.value_score >= min_val].copy()
+        if picks.empty:
+            st.info("No stocks reached that score. Lower the minimum.")
+        else:
+            px = load(tuple(picks.ticker), period="2y")
+            tech = []
+            for t in picks.ticker:
+                r = scanner.scan_frame(px[t], window) if t in px else None
+                tech.append(
+                    {
+                        "ticker": t,
+                        "tech_setups": r["score"] if r else None,
+                        "rsi": r["rsi"] if r else None,
+                        "active": ", ".join(
+                            k for k in ("golden_cross", "trend_pullback", "macd_turn") if r and r[k]
+                        ),
+                    }
+                )
+            show = picks.merge(pd.DataFrame(tech), on="ticker", how="left")
+            cols = ["ticker", "name", "sector", "value_score", "margin_of_safety_%", "pe", "pb",
+                    "roe_%", "debt_to_equity", "fcf_yield_%", "tech_setups", "active", "rsi", "price"]
+            st.subheader(f"{len(show)} value stocks")
+            st.dataframe(
+                show.sort_values(["tech_setups", "value_score"], ascending=False, na_position="last")[cols],
+                hide_index=True, use_container_width=True,
+            )
+
+            if st.button("Find best technical setup on these stocks"):
+                with st.spinner("Backtesting on value stocks..."):
+                    bdata = load(tuple(picks.ticker), period="8y")
+                    st.session_state["val_bt"] = bt.backtest(bdata, window=window, cooldown=10)
+
+            vb = st.session_state.get("val_bt")
+            if vb is not None:
+                st.dataframe(vb, hide_index=True, use_container_width=True)
+                cand = vb[~vb.setup.str.startswith("ALL") & (vb.days_after == 60) & (vb.signals >= 30)]
+                if not cand.empty:
+                    best = cand.sort_values("edge_vs_baseline_%", ascending=False).iloc[0]
+                    st.success(
+                        f"Best at 60 days: {best.setup} (edge {best['edge_vs_baseline_%']}% vs baseline, "
+                        f"win rate {best['win_rate_%']}%, {int(best.signals)} signals)."
+                    )
+                st.warning(
+                    "Caution: these stocks were picked using today's numbers, which looks backward at "
+                    "history (look-ahead bias), so past results are flattered. Setups with few signals "
+                    "are noise."
+                )
